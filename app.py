@@ -166,28 +166,31 @@ if page == "Setup":
                 st.warning("Enter both a company name and website URL.", icon=":material/warning:")
             else:
                 norm_url = normalize_url(comp_url)
-                with st.status(f"Researching {comp_name.strip()}...", expanded=True) as status:
-                    st.write("Checking robots.txt and fetching public pages...")
-                    profile = research(comp_name.strip(), norm_url)
-                    st.write("Saving company profile to database...")
-                    with Session() as s:
-                        comp = Company(name=comp_name.strip(), url=norm_url, profile=profile)
-                        s.add(comp)
-                        s.flush()
-                        s.add(
-                            Run(
-                                company_id=comp.id,
-                                job="research",
-                                status="success",
-                                log=f"Researched {comp.name} ({comp.url}): {len(profile.get('facts', []))} facts, {len(profile.get('assumptions', []))} assumptions.",
+                try:
+                    with st.status(f"Researching {comp_name.strip()}...", expanded=True) as status:
+                        st.write("Checking robots.txt and fetching public pages...")
+                        profile = research(comp_name.strip(), norm_url)
+                        st.write("Saving company profile to database...")
+                        with Session() as s:
+                            comp = Company(name=comp_name.strip(), url=norm_url, profile=profile)
+                            s.add(comp)
+                            s.flush()
+                            s.add(
+                                Run(
+                                    company_id=comp.id,
+                                    job="research",
+                                    status="success",
+                                    log=f"Researched {comp.name} ({comp.url}): {len(profile.get('facts', []))} facts, {len(profile.get('assumptions', []))} assumptions.",
+                                )
                             )
-                        )
-                        s.commit()
-                        new_id = comp.id
-                    st.session_state["active_company_id"] = new_id
-                    status.update(label=f"Profile created for {comp_name.strip()}", state="complete")
-                st.toast(f"Saved {comp_name.strip()}", icon=":material/check_circle:")
-                st.rerun()
+                            s.commit()
+                            new_id = comp.id
+                        st.session_state["active_company_id"] = new_id
+                        status.update(label=f"Profile created for {comp_name.strip()}", state="complete")
+                    st.toast(f"Saved {comp_name.strip()}", icon=":material/check_circle:")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Research failed: {exc}", icon=":material/error:")
 
     st.subheader("Tracked companies", icon=":material/domain:", anchor=False)
     if not companies:
@@ -330,8 +333,12 @@ elif page == "Interview":
         if len(history) < TOTAL_QUESTIONS:
             q_state_key = f"pending_q_{comp.id}_{len(history)}"
             if q_state_key not in st.session_state:
-                with st.spinner("Generating tailored question..."):
-                    st.session_state[q_state_key] = next_question(comp.profile or {}, history)
+                try:
+                    with st.spinner("Generating tailored question..."):
+                        st.session_state[q_state_key] = next_question(comp.profile or {}, history)
+                except Exception as exc:
+                    st.error(f"Could not generate interview question: {exc}", icon=":material/error:")
+                    st.stop()
             q_obj = st.session_state[q_state_key]
 
             with st.container(border=True):
@@ -428,14 +435,17 @@ elif page == "Signal Stack":
                 st.subheader("Source discovery", icon=":material/travel_explore:", anchor=False)
                 st.write("Search public web & RSS feeds using your profile and interview answers to propose up to 30 justified sources.")
                 if st.button("Run source discovery", type="primary", icon=":material/search:"):
-                    with st.status("Discovering candidate sources...", expanded=True) as status:
-                        res = discover_sources(comp.id, max_sources=30)
-                        status.update(
-                            label=f"Proposed {len(res['added'])} new sources from {res['candidates_checked']} candidates",
-                            state="complete",
-                        )
-                    st.toast(f"Added {len(res['added'])} proposed sources", icon=":material/check_circle:")
-                    st.rerun()
+                    try:
+                        with st.status("Discovering candidate sources...", expanded=True) as status:
+                            res = discover_sources(comp.id, max_sources=30)
+                            status.update(
+                                label=f"Proposed {len(res['added'])} new sources from {res['candidates_checked']} candidates",
+                                state="complete",
+                            )
+                        st.toast(f"Added {len(res['added'])} proposed sources", icon=":material/check_circle:")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Source discovery failed: {exc}", icon=":material/error:")
 
         with col_ctx:
             with st.container(border=True):
@@ -450,10 +460,13 @@ elif page == "Signal Stack":
 
                 if reassess_clicked:
                     note = change_note.strip() or "Updated company profile and founder priorities"
-                    with st.spinner("Reassessing source stack for new context..."):
-                        diff = reassess_sources_on_context_change(comp.id, change_note=note)
-                    st.session_state[f"last_diff_{comp.id}"] = diff
-                    st.toast("Context reassessment complete", icon=":material/check_circle:")
+                    try:
+                        with st.spinner("Reassessing source stack for new context..."):
+                            diff = reassess_sources_on_context_change(comp.id, change_note=note)
+                        st.session_state[f"last_diff_{comp.id}"] = diff
+                        st.toast("Context reassessment complete", icon=":material/check_circle:")
+                    except Exception as exc:
+                        st.error(f"Context reassessment failed: {exc}", icon=":material/error:")
 
         diff = st.session_state.get(f"last_diff_{comp.id}")
         if diff:
@@ -838,11 +851,14 @@ elif page == "Monday Brief":
         st.header(f"Monday Morning Brief — {comp.name}", icon=":material/newspaper:", anchor=False)
 
         if st.button("Generate Monday Morning Brief", type="primary", icon=":material/auto_awesome:"):
-            with st.status("Drafting 10-section brief with grounded citations...", expanded=True) as status:
-                brief = generate_brief(comp.id)
-                status.update(label=f"Brief #{brief.id} generated", state="complete")
-            st.toast(f"Generated Brief #{brief.id}", icon=":material/check_circle:")
-            st.rerun()
+            try:
+                with st.status("Drafting 10-section brief with grounded citations...", expanded=True) as status:
+                    brief = generate_brief(comp.id)
+                    status.update(label=f"Brief #{brief.id} generated", state="complete")
+                st.toast(f"Generated Brief #{brief.id}", icon=":material/check_circle:")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Brief generation failed: {exc}", icon=":material/error:")
 
         with Session() as s:
             briefs = s.query(Brief).filter_by(company_id=comp.id).order_by(Brief.id.desc()).all()

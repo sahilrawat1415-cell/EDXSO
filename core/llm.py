@@ -22,13 +22,33 @@ LLM_STATS = {
 _MODEL_COOLDOWNS: dict[str, float] = {}
 
 
+def _get_env_or_secret(key: str, default: str = "") -> str:
+    val = os.getenv(key, "").strip()
+    if val:
+        return val
+    try:
+        import streamlit as st
+
+        sval = str(st.secrets.get(key, "")).strip()
+        if sval:
+            os.environ[key] = sval
+            return sval
+    except Exception:
+        pass
+    return default
+
+
+def _sanitize_error(exc: Exception) -> str:
+    return re.sub(r"gsk_[A-Za-z0-9]+", "gsk_***", str(exc))
+
+
 def _groq(prompt: str, model_override: str | None = None) -> str:
     from groq import Groq
 
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    api_key = _get_env_or_secret("GROQ_API_KEY")
     if not api_key:
         raise RuntimeError("GROQ_API_KEY not configured")
-    model = model_override or os.getenv("GROQ_MODEL", "").strip() or DEFAULT_GROQ_MODEL
+    model = model_override or _get_env_or_secret("GROQ_MODEL", DEFAULT_GROQ_MODEL)
     client = Groq(api_key=api_key, timeout=30.0, max_retries=0)
     kwargs = {
         "model": model,
@@ -75,9 +95,9 @@ def _extract_json(raw: str) -> dict:
 
 def _provider_chain():
     """Return ordered list of Groq models to try."""
-    if not os.getenv("GROQ_API_KEY", "").strip():
+    if not _get_env_or_secret("GROQ_API_KEY"):
         return []
-    primary_groq = os.getenv("GROQ_MODEL", "").strip() or DEFAULT_GROQ_MODEL
+    primary_groq = _get_env_or_secret("GROQ_MODEL", DEFAULT_GROQ_MODEL)
     chain = []
     seen = set()
     for m in [primary_groq, *GROQ_FALLBACK_MODELS]:
@@ -89,9 +109,9 @@ def _provider_chain():
 
 def configured_providers() -> dict:
     """Return configuration readiness without revealing any secret keys."""
-    primary = os.getenv("GROQ_MODEL", "").strip() or DEFAULT_GROQ_MODEL
+    primary = _get_env_or_secret("GROQ_MODEL", DEFAULT_GROQ_MODEL)
     return {
-        "groq_configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
+        "groq_configured": bool(_get_env_or_secret("GROQ_API_KEY")),
         "groq_model": primary,
         "fallback_models": [m for m in GROQ_FALLBACK_MODELS if m != primary],
     }
@@ -134,4 +154,4 @@ def ask_json(prompt: str, retries: int = 4, backoff: float = 3.0) -> dict:
             time.sleep(wait_s)
 
     LLM_STATS["failures"] += 1
-    raise RuntimeError(f"LLM failed: {error}")
+    raise RuntimeError(f"LLM failed: {_sanitize_error(error)}")
