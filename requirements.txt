@@ -1,0 +1,12 @@
+streamlit
+sqlalchemy
+psycopg2-binary
+python-dotenv
+groq
+httpx
+trafilatura
+feedparser
+ddgs
+pandas
+openpyxl
+pypdf
