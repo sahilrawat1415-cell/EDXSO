@@ -933,6 +933,14 @@ def test_brief_dedup_carried_over_domain_cap_sample_and_xss(temp_db, monkeypatch
     b3 = brief.generate_brief(cid, include_sample=True)
     assert "[SAMPLE]" in b3.body
 
+    # Dict-item lists and inline bullet formatting render cleanly without Python dict repr
+    formatted_dict = brief._format_section_value(
+        [{"action": "Ship integration", "owner": "Product", "area": "Market", "citation": "[R1]"}]
+    )
+    assert formatted_dict == "- [Product] Ship integration (Market) [R1]"
+    assert "{" not in formatted_dict
+    assert brief._format_section_value("• First [R1] • Second [R2]") == "- First [R1]\n- Second [R2]"
+
 
 def test_weekly_scheduler_iso_week_idempotency_and_catchup(temp_db):
     comp = db.Company(name="SchedCo", url="https://sched.example", profile={}, brief_day="Monday", brief_time="07:00", brief_tz="Asia/Kolkata")

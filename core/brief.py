@@ -75,6 +75,35 @@ def _cap_section_bullets(text: str, max_bullets: int = MAX_SECTION_BULLETS) -> s
     return "\n".join(lines[:max_bullets])
 
 
+def _format_section_value(val) -> str:
+    """Normalize LLM list/dict/inline-bullet section values cleanly into Markdown lines."""
+    if isinstance(val, list):
+        items: list[str] = []
+        for item in val:
+            if isinstance(item, dict):
+                act = str(item.get("action") or item.get("summary") or item.get("text") or "").strip()
+                owner = str(item.get("owner") or "").strip()
+                area = str(item.get("area") or "").strip()
+                cit = str(item.get("citation") or "").strip()
+                if act:
+                    prefix = f"[{owner}] " if owner else ""
+                    suffix = f" ({area})" if area else ""
+                    txt = f"{prefix}{act}{suffix} {cit}".strip()
+                else:
+                    txt = " — ".join(f"{k}: {v}" for k, v in item.items() if v)
+            else:
+                txt = str(item or "").strip()
+            if txt:
+                items.append(txt if txt.startswith(("- ", "* ")) else f"- {txt}")
+        return "\n".join(items)
+    content = str(val or "").strip()
+    if "•" in content:
+        parts = [p.strip() for p in content.split("•") if p.strip()]
+        if len(parts) >= 2:
+            return "\n".join(p if p.startswith(("- ", "* ")) else f"- {p}" for p in parts)
+    return content
+
+
 def _section_needs_citation_fix(sec_name: str, text: str) -> bool:
     t = (text or "").strip()
     if not t or t == "No meaningful development this week.":
@@ -249,7 +278,8 @@ Rules:
 1. Cite evidence ONLY using exact IDs from the records list, formatted like [R12]. Every claim bullet MUST include at least one [R#] citation.
 2. Cap each section at max 5 concise bullets and include a short "So what:" takeaway.
 3. Use the word "confirmed" ONLY for records whose verification is "verified".
-4. If a section has no supporting records, set its value strictly to "No meaningful development this week."
+4. If a section has no supporting records (especially "Internal Feedback & Risks" when no Internal records exist), set its value strictly to "No meaningful development this week."
+5. Format every section value as plain markdown text or strings (never raw JSON/dict objects).
 
 Required JSON keys:
 - sections: object with keys:
@@ -259,17 +289,20 @@ Required JSON keys:
                 required_keys=["sections"],
             )
 
+            has_internal = any(
+                r.is_internal or (isinstance(r.analysis, dict) and r.analysis.get("area") == "Internal")
+                for r in records
+            )
             raw_sections = raw.get("sections") or {}
             sections_text = {}
             rejected_ids = []
             failing_sections = []
 
             for sec in LLM_SECTIONS:
-                val = raw_sections.get(sec)
-                if isinstance(val, list):
-                    content = "\n".join(f"- {str(item).strip()}" for item in val if str(item).strip())
-                else:
-                    content = str(val or "").strip()
+                if sec == "Internal Feedback & Risks" and not has_internal:
+                    sections_text[sec] = "No meaningful development this week."
+                    continue
+                content = _format_section_value(raw_sections.get(sec))
                 if not content:
                     sections_text[sec] = "No meaningful development this week."
                     continue
@@ -293,8 +326,7 @@ Return JSON with key 'sections' containing those keys.""",
                     )
                     fixed_map = regen.get("sections") or {}
                     for sec in failing_sections:
-                        val = fixed_map.get(sec)
-                        txt = "\n".join(f"- {x}" for x in val) if isinstance(val, list) else str(val or "").strip()
+                        txt = _format_section_value(fixed_map.get(sec))
                         cleaned, bad = _sanitize_citations(txt, valid_ids, sample_ids=sample_ids)
                         rejected_ids.extend(bad)
                         cleaned = _enforce_confirmed_rule(_cap_section_bullets(cleaned), verified_ids)
@@ -328,7 +360,13 @@ Return JSON with key 'sections' containing those keys.""",
                     }
                 )
 
-        carry_note = " | *Carried over from earlier weeks*" if carried_over else ""
+            if validated_actions and sections_text.get("Action Items & Owners") in ("", "No meaningful development this week."):
+                sections_text["Action Items & Owners"] = "\n".join(
+                    f"- [{a['owner']}] {a['action']} ({a['area']}) {a['citation']}"
+                    for a in validated_actions[:MAX_SECTION_BULLETS]
+                )
+
+        carry_note = " (Carried over from earlier weeks)" if carried_over else ""
         header = (
             f"# Monday Morning Brief — {company.name}\n\n"
             f"*Generated: {now().strftime('%Y-%m-%d %H:%M UTC')} | Signals reviewed: {len(records)}{carry_note}*\n"
