@@ -28,6 +28,16 @@ def normalize_db_url(db_url: str | None) -> str:
     url = (db_url or os.getenv("DATABASE_URL") or "sqlite:///signal.db").strip()
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        try:
+            import psycopg  # noqa: F401
+        except ImportError:
+            try:
+                import psycopg2  # noqa: F401
+
+                url = "postgresql+psycopg2://" + url[len("postgresql://") :]
+            except ImportError:
+                pass
     return url
 
 
