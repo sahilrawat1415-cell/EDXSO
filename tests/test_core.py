@@ -24,6 +24,14 @@ def temp_db(tmp_path):
 def test_db_url_normalization():
     assert db.normalize_db_url("postgres://u:p@h:5432/db") == "postgresql://u:p@h:5432/db"
     assert db.normalize_db_url("sqlite:///signal.db") == "sqlite:///signal.db"
+    assert (
+        db.normalize_db_url("postgresql://postgres.ref:P@ss#1/2@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres")
+        == "postgresql://postgres.ref:P%40ss%231%2F2@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres?sslmode=require"
+    )
+    assert (
+        db.normalize_db_url("postgresql://postgres.ref:P%40ss@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres?sslmode=require")
+        == "postgresql://postgres.ref:P%40ss@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres?sslmode=require"
+    )
 
 
 def test_llm_extract_json_and_fallback(monkeypatch):

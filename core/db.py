@@ -1,5 +1,6 @@
 import datetime as dt
 import os
+from urllib.parse import quote, unquote
 from dotenv import load_dotenv
 from sqlalchemy import (
     Boolean,
@@ -28,6 +29,18 @@ def normalize_db_url(db_url: str | None) -> str:
     url = (db_url or os.getenv("DATABASE_URL") or "sqlite:///signal.db").strip()
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://") :]
+    if url.startswith("postgresql://") or url.startswith("postgresql+"):
+        scheme, rest = url.split("://", 1)
+        if "@" in rest:
+            creds, host_and_path = rest.rsplit("@", 1)
+            if ":" in creds:
+                user, raw_pw = creds.split(":", 1)
+                encoded_pw = quote(unquote(raw_pw), safe="")
+                creds = f"{user}:{encoded_pw}"
+            if ("supabase." in host_and_path or "neon.tech" in host_and_path) and "sslmode=" not in host_and_path:
+                sep = "&" if "?" in host_and_path else "?"
+                host_and_path = f"{host_and_path}{sep}sslmode=require"
+            url = f"{scheme}://{creds}@{host_and_path}"
     if url.startswith("postgresql://"):
         try:
             import psycopg  # noqa: F401

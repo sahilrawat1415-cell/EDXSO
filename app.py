@@ -13,6 +13,7 @@ except Exception:
 from core.analysis import analyze_company
 from core.brief import brief_to_html, generate_brief, update_action_status
 from core.crawler import crawl, normalize_url
+from core import db as core_db
 from core.db import (
     Answer,
     Brief,
@@ -23,7 +24,6 @@ from core.db import (
     Source,
     SourceEvent,
     configure_engine,
-    engine,
     init_db,
     normalize_db_url,
     now,
@@ -59,10 +59,43 @@ st.set_page_config(
     layout="wide",
 )
 
-target_db_url = normalize_db_url(None)
-if target_db_url != engine.url.render_as_string(hide_password=False):
+if st.session_state.get("force_local_sqlite"):
+    target_db_url = "sqlite:///signal.db"
+else:
+    target_db_url = normalize_db_url(None)
+
+if "[YOUR-DATABASE-PASSWORD]" in target_db_url or "[YOUR-PASSWORD]" in target_db_url:
+    st.error(
+        "Your `DATABASE_URL` in Streamlit Secrets still contains the `[YOUR-DATABASE-PASSWORD]` placeholder. "
+        "Open **Manage app → Settings → Secrets**, replace `[YOUR-DATABASE-PASSWORD]` with your Supabase database password, "
+        "and click **Save changes**.",
+        icon=":material/error:",
+    )
+    if st.button("Use temporary local SQLite instead", type="primary"):
+        st.session_state["force_local_sqlite"] = True
+        st.rerun()
+    st.stop()
+
+if target_db_url != core_db.engine.url.render_as_string(hide_password=False):
     configure_engine(target_db_url)
-init_db()
+
+try:
+    init_db()
+except Exception as db_exc:
+    err_txt = str(db_exc)
+    if "password authentication failed" in err_txt.lower():
+        st.error(
+            "Supabase rejected the database password in `DATABASE_URL`. "
+            "Open Supabase → **Project Settings → Database → Reset database password**, set a simple password "
+            "(letters and numbers), put that password into **Manage app → Settings → Secrets**, and click **Save changes**.",
+            icon=":material/lock:",
+        )
+    else:
+        st.error(f"Database connection failed: {err_txt.splitlines()[0]}", icon=":material/error:")
+    if st.button("Use temporary local SQLite instead", type="primary"):
+        st.session_state["force_local_sqlite"] = True
+        st.rerun()
+    st.stop()
 
 # ---------------------------------------------------------------------------
 # Sidebar navigation & active company context
@@ -94,7 +127,7 @@ with st.sidebar:
     page = st.sidebar.radio("Navigation", PAGES, key="nav_page")
 
     providers = configured_providers()
-    db_kind = "Postgres" if normalize_db_url(None).startswith("postgres") else "SQLite"
+    db_kind = "Postgres" if core_db.engine.url.drivername.startswith("postgres") else "SQLite"
     st.caption("System status")
     badges = []
     if providers["groq_configured"]:
@@ -964,7 +997,7 @@ elif page == "Settings":
                 "Groq API": "Configured" if providers["groq_configured"] else "Not configured",
                 "Primary Model": providers["groq_model"],
                 "Fallback Models": ", ".join(providers["fallback_models"]),
-                "Database Backend": "PostgreSQL" if normalize_db_url(None).startswith("postgres") else "SQLite (local)",
+                "Database Backend": "PostgreSQL" if core_db.engine.url.drivername.startswith("postgres") else "SQLite (local)",
             },
             border="horizontal",
             width="content",
