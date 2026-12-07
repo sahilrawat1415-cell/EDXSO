@@ -5,6 +5,11 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+try:
+    st.secrets.load_if_toml_exists()
+except Exception:
+    pass
+
 from core.analysis import analyze_company
 from core.brief import brief_to_html, generate_brief, update_action_status
 from core.crawler import crawl, normalize_url
@@ -17,6 +22,8 @@ from core.db import (
     Session,
     Source,
     SourceEvent,
+    configure_engine,
+    engine,
     init_db,
     normalize_db_url,
     now,
@@ -52,6 +59,9 @@ st.set_page_config(
     layout="wide",
 )
 
+target_db_url = normalize_db_url(None)
+if target_db_url != engine.url.render_as_string(hide_password=False):
+    configure_engine(target_db_url)
 init_db()
 
 # ---------------------------------------------------------------------------
