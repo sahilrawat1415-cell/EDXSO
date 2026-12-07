@@ -211,23 +211,41 @@ def discover_sources(company_id: int, max_sources: int = 30) -> dict:
     found, llm_competitors, rss_candidates = _collect_candidates(profile, answers, company.name, company.url)
 
     selected: list[dict] = []
+    comp_list: list[dict] = []
     if found:
+        pick_cap = min(max_sources, 20)
         compact_found = [
-            {"category": f["category"], "url": f["url"], "snippet": f["snippet"][:120]}
-            for f in found[:40]
+            {"category": f["category"], "url": f["url"], "snippet": f["snippet"][:100]}
+            for f in found[:35]
         ]
-        picked = ask_json(
-            f"""Company: {company.name}
-Profile summary: {profile.get('summary', '')} | Segments: {profile.get('segments', [])[:5]}
+        try:
+            picked = ask_json(
+                f"""Company: {company.name}
+Profile summary: {profile.get('summary', '')[:250]} | Segments: {profile.get('segments', [])[:4]}
 Candidate URLs from live web search:
 {compact_found}
 
-Select up to {max_sources} high-value monitoring sources strictly using ONLY URLs present in Candidate URLs.
-Aim for balanced coverage across Customers, Competitors, and Market.
+Select up to {pick_cap} high-value monitoring sources strictly using ONLY URLs present in Candidate URLs.
+Keep each 'reason' short (max 10 words) and aim for balanced coverage across Customers, Competitors, and Market.
 Return a JSON object with:
 - sources: list of {{"url": "...", "category": "Customers"|"Competitors"|"Market", "kind": "rss"|"page", "reason": "...", "reliability": 0.0-1.0}}
 - competitors: list of 5-10 competitors supported by candidate snippets, each {{"name": "...", "evidence": "...", "source_url": "..."}}"""
-        )
+            )
+        except Exception:
+            picked = {
+                "sources": [
+                    {
+                        "url": f["url"],
+                        "category": f["category"],
+                        "kind": "page",
+                        "reason": f"Search candidate: {f.get('title') or f['category']}",
+                        "reliability": 0.6,
+                    }
+                    for f in found[:pick_cap]
+                ],
+                "competitors": [],
+            }
+
         valid_urls = {f["url"] for f in found}
         for item in picked.get("sources") or []:
             u = normalize_url(item.get("url") or "")
@@ -246,7 +264,6 @@ Return a JSON object with:
                 )
 
         # Merge evidence-backed competitors (5-10)
-        comp_list = []
         seen_names = set()
         for c in picked.get("competitors") or []:
             cname = (c.get("name") or "").strip() if isinstance(c, dict) else ""
