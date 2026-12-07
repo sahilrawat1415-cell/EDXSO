@@ -3,7 +3,7 @@ from urllib.parse import quote_plus, urljoin, urlparse
 import feedparser
 from ddgs import DDGS
 
-from core.crawler import allowed, discover_rss_feeds_in_html, fetch, normalize_url
+from core.crawler import allowed, discover_rss_feeds_in_html, fetch, normalize_url, web_search
 from core.db import Answer, Company, Run, Session, Source, SourceEvent, now
 from core.llm import ask_json
 
@@ -74,7 +74,7 @@ def _probe_publisher_rss(page_url: str) -> list[str]:
     return discovered
 
 
-def _collect_candidates(profile: dict, answers: list[dict], company_name: str) -> tuple[list[dict], list[str], list[dict]]:
+def _collect_candidates(profile: dict, answers: list[dict], company_name: str, company_url: str = "") -> tuple[list[dict], list[str], list[dict]]:
     compact_profile = {
         "summary": profile.get("summary", ""),
         "products": profile.get("products", [])[:6],
@@ -106,7 +106,7 @@ Return a JSON object with keys:
         if not query:
             continue
         try:
-            for r in DDGS().text(query, max_results=6):
+            for r in web_search(query, max_results=6, ddgs_cls=DDGS):
                 href = normalize_url(r.get("href") or "")
                 if not href or href in seen_urls:
                     continue
@@ -165,6 +165,31 @@ Return a JSON object with keys:
                             "reliability": 0.75,
                         }
                     )
+        if company_url:
+            for feed_url in _probe_publisher_rss(company_url):
+                if feed_url not in seen_urls:
+                    seen_urls.add(feed_url)
+                    rss_candidates.append(
+                        {
+                            "category": "Market",
+                            "url": feed_url,
+                            "kind": "rss",
+                            "reason": f"Official site RSS feed discovered at {company_url}.",
+                            "reliability": 0.85,
+                        }
+                    )
+        hn_url = f"https://hnrss.org/newest?q={quote_plus(company_name)}"
+        if hn_url not in seen_urls and allowed(hn_url):
+            seen_urls.add(hn_url)
+            rss_candidates.append(
+                {
+                    "category": "Market",
+                    "url": hn_url,
+                    "kind": "rss",
+                    "reason": f"Hacker News RSS feed monitoring '{company_name}' mentions.",
+                    "reliability": 0.7,
+                }
+            )
 
     return found, q_data.get("competitors") or [], rss_candidates
 
@@ -183,7 +208,7 @@ def discover_sources(company_id: int, max_sources: int = 30) -> dict:
         ]
         existing_urls = {src.url for src in s.query(Source).filter_by(company_id=company_id).all()}
 
-    found, llm_competitors, rss_candidates = _collect_candidates(profile, answers, company.name)
+    found, llm_competitors, rss_candidates = _collect_candidates(profile, answers, company.name, company.url)
 
     selected: list[dict] = []
     if found:
@@ -379,7 +404,7 @@ Return a JSON object with keys:
         if not q:
             continue
         try:
-            for r in DDGS().text(q, max_results=5):
+            for r in web_search(q, max_results=5, ddgs_cls=DDGS):
                 href = normalize_url(r.get("href") or "")
                 if not href or href in seen_urls:
                     continue

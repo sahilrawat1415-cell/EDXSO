@@ -774,6 +774,13 @@ elif page == "Feed":
             visible_records.append(rec)
 
         st.caption(f"Showing {len(visible_records)} of {len(records)} records")
+        pending_hidden = sum(1 for r in records if r.score is None)
+        if min_score > 0 and pending_hidden:
+            st.info(
+                f"{pending_hidden} newly crawled pending record(s) are hidden because Minimum score is {min_score:.2f}. "
+                "Click **Analyze pending records** or lower Minimum score to 0.00.",
+                icon=":material/info:",
+            )
 
         scored_vis = [r for r in visible_records if r.score is not None and isinstance(r.analysis, dict)]
         if scored_vis:

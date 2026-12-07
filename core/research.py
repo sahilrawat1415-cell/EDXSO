@@ -2,7 +2,7 @@ from urllib.parse import urljoin
 
 from ddgs import DDGS
 
-from core.crawler import normalize_url, page_text
+from core.crawler import normalize_url, page_text, web_search
 from core.db import Answer, Company, Session, now
 from core.llm import ask_json
 
@@ -49,11 +49,11 @@ def _search_evidence(name: str, url: str) -> tuple[list[dict], list[str]]:
 
     queries = [
         f"{name} company",
-        f'"{name}" products OR customers OR competitors',
+        f"{name} products customers competitors",
     ]
     for q in queries:
         try:
-            for r in DDGS().text(q, max_results=6):
+            for r in web_search(q, max_results=6, ddgs_cls=DDGS):
                 href = (r.get("href") or "").strip()
                 body = (r.get("body") or "").strip()
                 title = (r.get("title") or "").strip()

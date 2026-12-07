@@ -6,6 +6,7 @@ from urllib.robotparser import RobotFileParser
 import feedparser
 import httpx
 import trafilatura
+from ddgs import DDGS
 from lxml import html as lxml_html
 
 from core.db import Record, Run, Session, Source, now
@@ -14,6 +15,25 @@ UA = "SignalStackBot/0.1"
 _ROBOTS_CACHE: dict[str, tuple[float, RobotFileParser | None]] = {}
 _LAST_FETCH: dict[str, float] = {}
 _ROBOTS_TTL_SEC = 900.0
+
+
+def web_search(query: str, max_results: int = 6, ddgs_cls=None) -> list[dict]:
+    """Search public web across resilient ddgs backends (bing, brave, auto)."""
+    cls = ddgs_cls or DDGS
+    last_err = None
+    for backend in ("bing", "brave", "auto"):
+        try:
+            try:
+                rows = list(cls().text(query, max_results=max_results, backend=backend))
+            except TypeError:
+                rows = list(cls().text(query, max_results=max_results))
+            if rows:
+                return rows
+        except Exception as exc:
+            last_err = exc
+    if last_err:
+        raise last_err
+    return []
 
 
 def normalize_url(url: str) -> str:
