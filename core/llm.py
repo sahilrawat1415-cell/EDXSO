@@ -6,11 +6,11 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 GROQ_FALLBACK_MODELS = [
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
     "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
 ]
 
 LLM_STATS = {
@@ -39,7 +39,8 @@ def _groq(prompt: str, model_override: str | None = None) -> str:
     if "gpt-oss" in model.lower():
         kwargs["reasoning_effort"] = "low"
     if "qwen" in model.lower():
-        kwargs["max_tokens"] = 950
+        kwargs["reasoning_effort"] = "none"
+        kwargs["max_tokens"] = 900
     try:
         r = client.chat.completions.create(**kwargs)
     except Exception as exc:

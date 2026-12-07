@@ -23,7 +23,7 @@ Scheduler / Manual ─▶ Crawler (robots.txt) ─▶ De-dup ─▶ Analysis & R
 
 ### Core Modules
 - `core/db.py`: SQLAlchemy ORM (`Company`, `Answer`, `Source`, `SourceEvent`, `Record`, `Brief`, `Run`) supporting local SQLite and hosted PostgreSQL (`postgres://` automatically normalized to `postgresql://`).
-- `core/llm.py`: JSON-enforced Groq client (`openai/gpt-oss-120b` primary, cooldown-aware fallback to `openai/gpt-oss-20b` and `qwen/qwen3.8-27b`) with JSON fence stripping and zero-retry SDK bypass for deterministic rate-limit recovery.
+- `core/llm.py`: JSON-enforced Groq client (`qwen/qwen3.8-27b` primary, cooldown-aware fallback to `openai/gpt-oss-20b` and `openai/gpt-oss-120b`) with JSON fence stripping and zero-retry SDK bypass for deterministic rate-limit recovery.
 - `core/research.py`: Collects homepage text (plus `/about` and `/products` fallback subpages for JS-heavy sites) and DuckDuckGo snippets (`ddgs`), separating URL-grounded `facts` from unverified `assumptions` and explicit `limitations`.
 - `core/interview.py`: Adaptive 10-question founder interview covering revenue, segments, pain points, differentiation, competitors, market shifts, risks, priorities, internal data, and key decisions—supporting vague-answer follow-ups, skipping, and inline edits that trigger profile rebuilds.
 - `core/sources.py`: Discovers up to 30 candidate URLs strictly validated against search results, checks `robots.txt` for Google News RSS vs. publisher RSS feeds, extracts 5–10 evidence-backed competitors, and handles **Context Change Reassessment** (recording added/removed sources and reasons in `source_events`).

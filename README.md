@@ -92,7 +92,7 @@ streamlit run app.py
 | Name | Purpose |
 |---|---|
 | GROQ_API_KEY | Primary Groq LLM API key (free tier) |
-| GROQ_MODEL | Groq model (default: `openai/gpt-oss-120b`; auto-falls back to `openai/gpt-oss-20b` and `qwen/qwen3.8-27b`) |
+| GROQ_MODEL | Groq model (default: `qwen/qwen3.8-27b`; auto-falls back to `openai/gpt-oss-20b` and `openai/gpt-oss-120b`) |
 | DATABASE_URL | `sqlite:///signal.db` locally, or a hosted PostgreSQL URL (`postgresql://...`) when deployed |
 
 ### How to use `DATABASE_URL` (Local vs. Deployed)
@@ -106,7 +106,7 @@ streamlit run app.py
    - Add it to **Streamlit Community Cloud** → App Settings → **Secrets**:
      ```toml
      GROQ_API_KEY = "gsk_..."
-     GROQ_MODEL = "openai/gpt-oss-120b"
+     GROQ_MODEL = "qwen/qwen3.8-27b"
      DATABASE_URL = "postgresql://USER:PASSWORD@HOST:5432/DBNAME?sslmode=require"
      ```
    - Add `GROQ_API_KEY`, `GROQ_MODEL`, and the exact same `DATABASE_URL` to **GitHub Repo Settings → Secrets and variables → Actions** so `jobs/weekly.py` and `jobs/monthly_audit.py` write directly to the live database.

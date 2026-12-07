@@ -9,7 +9,7 @@
 | Layer | Provider / Tool | Plan / Tier | Monthly Cost | Limits & Constraints |
 |---|---|---|---|---|
 | **UI Hosting** | Streamlit Community Cloud | Free Tier | $0.00 | Public GitHub repo hosting; apps sleep on inactivity; ephemeral local disk (requires external Postgres). |
-| **LLM Inference** | Groq API (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) | Free Tier | $0.00 | 8,000 tokens/min and 1,000 requests/day per model observed on account; `core/llm.py` rotates across models on `429` cooldowns. |
+| **LLM Inference** | Groq API (`qwen/qwen3.8-27b`, `openai/gpt-oss-20b`, `openai/gpt-oss-120b`) | Free Tier | $0.00 | 8,000 tokens/min and 1,000 requests/day per model observed on account; `core/llm.py` rotates across models on `429` cooldowns. |
 | **Web Search** | `ddgs` (DuckDuckGo Search) | Open Source / Free | $0.00 | Unauthenticated search; rate limits apply under heavy burst queries. |
 | **Crawling & Parsing** | `httpx`, `trafilatura`, `feedparser`, `pypdf`, `pandas`, `openpyxl` | Open Source | $0.00 | Runs locally or inside GitHub Actions; obeys `robots.txt` and 2s domain rate limits. |
 | **Database (Local)** | SQLite (`sqlite:///signal.db`) | Built-in | $0.00 | Single-machine file storage; ideal for local development and testing. |
