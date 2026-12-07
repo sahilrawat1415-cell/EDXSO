@@ -1,4 +1,4 @@
-from core.db import Answer, Company, Session
+from core.db import Answer, Session
 from core.llm import ask_json
 from core.research import rebuild_profile
 

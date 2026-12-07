@@ -36,6 +36,6 @@ At ~246k tokens/month across 3 companies, steady-state usage stays comfortably i
 ---
 
 ## 3. Operational Limitations & Mitigations
-- **Free-Tier TPM Caps (8,000 TPM):** Prompts in `core/research.py`, `core/interview.py`, `core/sources.py`, `core/analysis.py`, and `core/brief.py` are trimmed to compact fields, and `core/llm.py` enforces 30s per-model cooldown rotation on `429` errors.
+- **Free-Tier TPM Caps (8,000 TPM / 1,000 OTPM):** Prompts in `core/research.py`, `core/interview.py`, `core/sources.py`, `core/analysis.py`, and `core/brief.py` are trimmed to compact fields via `truncate_for_tokens()`, and `core/llm.py` enforces `Retry-After` cooldown rotation across Groq models plus optional OpenRouter/Gemini fallbacks while logging token usage in the `Usage` table.
 - **Crawler Blocking:** Sites returning `401`/`403`/`5xx` or disallowing bots in `robots.txt` (including Google News RSS) are never bypassed; failures are surfaced in Source Manager health metrics and `Run` logs, while publisher RSS feeds are probed as compliant alternatives.
 - **Database Persistence in Deployment:** Moving `DATABASE_URL` from `sqlite:///signal.db` to a hosted Neon/Supabase PostgreSQL URI prevents data loss between Streamlit Community Cloud restarts and GitHub Actions scheduled runs.

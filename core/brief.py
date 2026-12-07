@@ -1,9 +1,15 @@
+import contextlib
 import datetime as dt
 import html as html_lib
+import logging
 import re
+from collections import defaultdict
+from urllib.parse import urlparse
 
 from core.db import Brief, Company, Record, Run, Session, now
 from core.llm import ask_json
+
+logger = logging.getLogger("signalstack.brief")
 
 REQUIRED_SECTIONS = [
     "Executive Summary",
@@ -20,23 +26,61 @@ REQUIRED_SECTIONS = [
 
 LLM_SECTIONS = REQUIRED_SECTIONS[:-1]
 CITATION_RE = re.compile(r"\[R(\d+)\]")
+MIN_ACTION_SCORE = 0.45
+MIN_WEEKLY_RECORDS = 5
+MAX_PER_DOMAIN = 3
+MAX_SECTION_BULLETS = 5
 
 
-def _sanitize_citations(text: str, valid_ids: set[int]) -> tuple[str, list[int]]:
-    """Strip any [R<id>] citations not present in valid_ids and return cleaned text + invalid IDs."""
+def _domain_of(url: str) -> str:
+    return urlparse(url or "").netloc.lower().removeprefix("www.") or "internal"
+
+
+def _sanitize_citations(text: str, valid_ids: set[int], sample_ids: set[int] | None = None) -> tuple[str, list[int]]:
+    """Strip non-existent [R<id>] citations and tag any sample-data citations with [SAMPLE]."""
     invalid: list[int] = []
+    sample_set = sample_ids or set()
 
     def _repl(match: re.Match) -> str:
         rid = int(match.group(1))
-        if rid in valid_ids:
-            return match.group(0)
-        invalid.append(rid)
-        return ""
+        if rid not in valid_ids:
+            invalid.append(rid)
+            return ""
+        if rid in sample_set:
+            return f"[R{rid}] [SAMPLE]"
+        return match.group(0)
 
     cleaned = CITATION_RE.sub(_repl, text or "")
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"[ \t]+([.,;:])", r"\1", cleaned)
     return cleaned.strip(), invalid
+
+
+def _enforce_confirmed_rule(text: str, verified_ids: set[int]) -> str:
+    """Allow the word 'confirmed' only when a bullet/line cites a verified record."""
+    out_lines = []
+    for line in (text or "").splitlines():
+        if "confirmed" in line.lower():
+            cited = {int(m) for m in CITATION_RE.findall(line)}
+            if not (cited & verified_ids):
+                line = re.sub(r"\bconfirmed\b", "reported", line, flags=re.IGNORECASE)
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def _cap_section_bullets(text: str, max_bullets: int = MAX_SECTION_BULLETS) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) <= max_bullets:
+        return "\n".join(lines)
+    return "\n".join(lines[:max_bullets])
+
+
+def _section_needs_citation_fix(sec_name: str, text: str) -> bool:
+    t = (text or "").strip()
+    if not t or t == "No meaningful development this week.":
+        return False
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    return any(not CITATION_RE.search(ln) for ln in lines)
 
 
 def _build_source_appendix(records: list[Record]) -> str:
@@ -49,20 +93,18 @@ def _build_source_appendix(records: list[Record]) -> str:
         "|---|---|---|---|---|---|---|---|",
     ]
     for rec in records:
-        rid = f"[R{rec.id}]"
+        a = rec.analysis if isinstance(rec.analysis, dict) else {}
+        is_sample = bool(a.get("sample_data"))
+        rid = f"[R{rec.id}]" + (" [SAMPLE]" if is_sample else "")
         title = (rec.title or "Untitled").replace("|", "/").replace("\n", " ").strip()[:80]
         url = (rec.url or "").strip()
         if url.startswith("http"):
             link_md = f"[{url[:45]}...]({url})" if len(url) > 48 else f"[{url}]({url})"
         else:
             link_md = (rec.source_label or url or "Internal upload").replace("|", "/")
-        published = (rec.published or "unknown").replace("|", "/")[:20]
-        discovered = rec.discovered.strftime("%Y-%m-%d") if rec.discovered else "unknown"
-        verification = (
-            rec.analysis.get("verification", "unverified")
-            if isinstance(rec.analysis, dict)
-            else "unverified"
-        )
+        published = (rec.published or "NULL").replace("|", "/")[:20]
+        discovered = rec.discovered.strftime("%Y-%m-%d") if rec.discovered else "NULL"
+        verification = a.get("verification", "unverified")
         score = f"{rec.score:.3f}" if rec.score is not None else "n/a"
         snippet = " ".join((rec.text or "").split())[:130].replace("|", "/")
         if len(rec.text or "") > 130:
@@ -73,39 +115,100 @@ def _build_source_appendix(records: list[Record]) -> str:
     return "\n".join(lines)
 
 
-def _select_weekly_records(s, company_id: int, limit: int = 30) -> list[Record]:
-    cutoff = now() - dt.timedelta(days=7)
-    weekly = (
+def _apply_domain_cap(records: list[Record], max_per_domain: int = MAX_PER_DOMAIN, limit: int = 30) -> list[Record]:
+    counts: dict[str, int] = defaultdict(int)
+    selected: list[Record] = []
+    for rec in records:
+        dom = _domain_of(rec.url or "")
+        if counts[dom] >= max_per_domain:
+            continue
+        counts[dom] += 1
+        selected.append(rec)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _select_weekly_records(
+    s,
+    company_id: int,
+    limit: int = 30,
+    include_sample: bool = False,
+) -> tuple[list[Record], bool]:
+    """Select fresh weekly scored records excluding prior briefs; fallback to older if < 5 new."""
+    prior_briefs = s.query(Brief).filter_by(company_id=company_id).all()
+    used_ids: set[int] = set()
+    for b in prior_briefs:
+        for rid in (b.record_ids or []):
+            with contextlib.suppress(TypeError, ValueError):
+                used_ids.add(int(rid))
+
+    all_scored = (
         s.query(Record)
         .filter(
             Record.company_id == company_id,
             Record.score.is_not(None),
-            Record.discovered >= cutoff,
+            Record.analysis.is_not(None),
         )
-        .order_by(Record.score.desc())
-        .limit(limit)
-        .all()
-    )
-    if weekly:
-        return weekly
-    return (
-        s.query(Record)
-        .filter(Record.company_id == company_id, Record.score.is_not(None))
-        .order_by(Record.score.desc())
-        .limit(limit)
+        .order_by(Record.score.desc(), Record.id.desc())
         .all()
     )
 
+    eligible: list[Record] = []
+    for rec in all_scored:
+        a = rec.analysis if isinstance(rec.analysis, dict) else {}
+        if not include_sample and a.get("sample_data"):
+            continue
+        if a.get("quote_verified") is False:
+            continue
+        eligible.append(rec)
 
-def generate_brief(company_id: int, limit: int = 30) -> Brief:
-    """Generate and persist a 10-section Monday Morning Brief with strict citation validation."""
+    cutoff = now() - dt.timedelta(days=7)
+    fresh_unused = [
+        r for r in eligible
+        if r.discovered and r.discovered >= cutoff and r.id not in used_ids
+    ]
+    fresh_capped = _apply_domain_cap(fresh_unused, max_per_domain=MAX_PER_DOMAIN, limit=limit)
+    if len(fresh_capped) >= MIN_WEEKLY_RECORDS or not eligible:
+        return fresh_capped, False
+
+    # Fewer than 5 fresh unused records -> fall back to top older unused, then older used
+    older_unused = [r for r in eligible if r.id not in {x.id for x in fresh_capped} and r.id not in used_ids]
+    older_used = [r for r in eligible if r.id not in {x.id for x in fresh_capped} and r.id in used_ids]
+    combined = fresh_capped + older_unused + older_used
+    final_records = _apply_domain_cap(combined, max_per_domain=MAX_PER_DOMAIN, limit=limit)
+    carried_over = any(r.id in used_ids or not r.discovered or r.discovered < cutoff for r in final_records)
+    return final_records, carried_over
+
+
+def generate_brief(
+    company_id: int,
+    limit: int = 30,
+    include_sample: bool = False,
+) -> Brief:
+    """Generate and persist a 10-section Monday Morning Brief with strict citation & verification enforcement."""
     with Session() as s:
         company = s.get(Company, company_id)
         if not company:
             raise ValueError(f"Company {company_id} not found")
 
-        records = _select_weekly_records(s, company_id, limit=limit)
+        records, carried_over = _select_weekly_records(
+            s,
+            company_id,
+            limit=limit,
+            include_sample=include_sample,
+        )
         valid_ids = {rec.id for rec in records}
+        verified_ids = {
+            rec.id
+            for rec in records
+            if isinstance(rec.analysis, dict) and rec.analysis.get("verification") == "verified"
+        }
+        sample_ids = {
+            rec.id
+            for rec in records
+            if isinstance(rec.analysis, dict) and rec.analysis.get("sample_data")
+        }
 
         if not records:
             sections_text = {sec: "No meaningful development this week." for sec in LLM_SECTIONS}
@@ -130,7 +233,7 @@ def generate_brief(company_id: int, limit: int = 30) -> Brief:
                 )
 
             compact_profile = {
-                "summary": (company.profile or {}).get("summary", "")[:250],
+                "summary": (company.profile or {}).get("summary", "")[:240],
                 "products": (company.profile or {}).get("products", [])[:4],
                 "segments": (company.profile or {}).get("segments", [])[:4],
             }
@@ -138,26 +241,29 @@ def generate_brief(company_id: int, limit: int = 30) -> Brief:
                 f"""You are drafting the executive Monday Morning Brief for "{company.name}".
 Company profile: {compact_profile}
 
-Verified/scored intelligence records for this week (sorted by score):
+Scored intelligence records (sorted by score):
 {payload}
 
 Write sections 1 through 9 below.
 Rules:
-1. Cite evidence ONLY using exact IDs from the records list, formatted like [R12]. Never invent an ID.
-2. Never fabricate facts or numbers beyond the records provided.
-3. If a section has no supporting records, set its value strictly to "No meaningful development this week."
-4. Use concise executive bullets or short paragraphs in Markdown.
+1. Cite evidence ONLY using exact IDs from the records list, formatted like [R12]. Every claim bullet MUST include at least one [R#] citation.
+2. Cap each section at max 5 concise bullets and include a short "So what:" takeaway.
+3. Use the word "confirmed" ONLY for records whose verification is "verified".
+4. If a section has no supporting records, set its value strictly to "No meaningful development this week."
 
 Required JSON keys:
-- sections: object containing keys:
+- sections: object with keys:
   "Executive Summary", "Top Signals", "Customer Voice", "Competitor Moves", "Market & Macro",
   "Internal Feedback & Risks", "Opportunities", "Threats", "Action Items & Owners"
-- actions: list of objects {{"action": "...", "owner": "...", "area": "...", "citation": "[R...]"}}"""
+- actions: list of {{"action": "...", "owner": "...", "area": "...", "citation": "[R...]"}}""",
+                required_keys=["sections"],
             )
 
             raw_sections = raw.get("sections") or {}
             sections_text = {}
             rejected_ids = []
+            failing_sections = []
+
             for sec in LLM_SECTIONS:
                 val = raw_sections.get(sec)
                 if isinstance(val, list):
@@ -167,10 +273,37 @@ Required JSON keys:
                 if not content:
                     sections_text[sec] = "No meaningful development this week."
                     continue
-                cleaned, bad = _sanitize_citations(content, valid_ids)
+                cleaned, bad = _sanitize_citations(content, valid_ids, sample_ids=sample_ids)
                 rejected_ids.extend(bad)
+                cleaned = _enforce_confirmed_rule(cleaned, verified_ids)
+                cleaned = _cap_section_bullets(cleaned)
                 sections_text[sec] = cleaned or "No meaningful development this week."
+                if _section_needs_citation_fix(sec, sections_text[sec]):
+                    failing_sections.append(sec)
 
+            # Regenerate ONLY sections missing citations on claims
+            if failing_sections:
+                try:
+                    regen = ask_json(
+                        f"""Regenerate ONLY these sections so EVERY bullet/sentence has an exact [R#] citation from {sorted(valid_ids)}:
+Sections to fix: {failing_sections}
+Records: {payload[:12]}
+Return JSON with key 'sections' containing those keys.""",
+                        required_keys=["sections"],
+                    )
+                    fixed_map = regen.get("sections") or {}
+                    for sec in failing_sections:
+                        val = fixed_map.get(sec)
+                        txt = "\n".join(f"- {x}" for x in val) if isinstance(val, list) else str(val or "").strip()
+                        cleaned, bad = _sanitize_citations(txt, valid_ids, sample_ids=sample_ids)
+                        rejected_ids.extend(bad)
+                        cleaned = _enforce_confirmed_rule(_cap_section_bullets(cleaned), verified_ids)
+                        if cleaned and not _section_needs_citation_fix(sec, cleaned):
+                            sections_text[sec] = cleaned
+                except Exception:
+                    pass
+
+            rec_score_map = {r.id: float(r.score or 0.0) for r in records}
             validated_actions = []
             for act in raw.get("actions") or []:
                 if not isinstance(act, dict):
@@ -178,8 +311,13 @@ Required JSON keys:
                 act_text = (act.get("action") or "").strip()
                 if not act_text:
                     continue
-                cit, bad = _sanitize_citations(str(act.get("citation") or ""), valid_ids)
+                cit, bad = _sanitize_citations(str(act.get("citation") or ""), valid_ids, sample_ids=sample_ids)
                 rejected_ids.extend(bad)
+                cited_ids = [int(m) for m in CITATION_RE.findall(cit)]
+                if not cited_ids:
+                    continue
+                if max(rec_score_map.get(cid, 0.0) for cid in cited_ids) < MIN_ACTION_SCORE:
+                    continue
                 validated_actions.append(
                     {
                         "action": act_text,
@@ -190,11 +328,14 @@ Required JSON keys:
                     }
                 )
 
+        carry_note = " | *Carried over from earlier weeks*" if carried_over else ""
         header = (
             f"# Monday Morning Brief — {company.name}\n\n"
-            f"*Generated: {now().strftime('%Y-%m-%d %H:%M UTC')} | Signals reviewed: {len(records)}*\n"
+            f"*Generated: {now().strftime('%Y-%m-%d %H:%M UTC')} | Signals reviewed: {len(records)}{carry_note}*\n"
         )
         parts = [header]
+        if carried_over and records:
+            parts.append("> **Carried over from earlier weeks:** Fewer than 5 fresh unused signals were available this week; top relevant signals were carried over.")
         for idx, sec in enumerate(LLM_SECTIONS, start=1):
             parts.append(f"## {idx}. {sec}\n\n{sections_text.get(sec, 'No meaningful development this week.')}")
         parts.append(f"## 10. Source Appendix\n\n{_build_source_appendix(records)}")
@@ -209,7 +350,7 @@ Required JSON keys:
         s.add(brief)
         s.flush()
 
-        note = f"Generated brief #{brief.id} from {len(records)} records."
+        note = f"Generated brief #{brief.id} from {len(records)} records (carried_over={carried_over})."
         if rejected_ids:
             note += f" Rejected invalid citation IDs: {sorted(set(rejected_ids))}."
         s.add(Run(company_id=company_id, job="brief", status="success", log=note))
@@ -236,17 +377,17 @@ def update_action_status(brief_id: int, action_index: int, new_status: str) -> B
 
 
 def brief_to_html(markdown_body: str, title: str = "Monday Morning Brief") -> str:
-    """Convert a Monday Morning Brief Markdown document into clean standalone HTML."""
+    """Convert Markdown brief into sanitized standalone HTML (no raw HTML pass-through)."""
     lines = (markdown_body or "").splitlines()
     html_parts: list[str] = []
     in_list = False
     in_table = False
 
     def _inline(text: str) -> str:
-        escaped = html_lib.escape(text)
+        escaped = html_lib.escape(text, quote=True)
         escaped = re.sub(
-            r"\[([^\]]+)\]\((https?://[^\)]+)\)",
-            r'<a href="\2" target="_blank" rel="noopener">\1</a>',
+            r"\[([^\]]+)\]\((https?://[^\s\)]+)\)",
+            r'<a href="\2" target="_blank" rel="noopener noreferrer">\1</a>',
             escaped,
         )
         escaped = re.sub(r"\*\*([^\*]+)\*\*", r"<strong>\1</strong>", escaped)
@@ -291,7 +432,10 @@ def brief_to_html(markdown_body: str, title: str = "Monday Morning Brief") -> st
         elif stripped.startswith("### "):
             _close_blocks()
             html_parts.append(f"<h3>{_inline(stripped[4:])}</h3>")
-        elif stripped.startswith("- ") or stripped.startswith("* "):
+        elif stripped.startswith("> "):
+            _close_blocks()
+            html_parts.append(f"<blockquote>{_inline(stripped[2:])}</blockquote>")
+        elif stripped.startswith(("- ", "* ")):
             if not in_list:
                 html_parts.append("<ul>")
                 in_list = True
@@ -307,11 +451,12 @@ def brief_to_html(markdown_body: str, title: str = "Monday Morning Brief") -> st
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{html_lib.escape(title)}</title>
+  <title>{html_lib.escape(title, quote=True)}</title>
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1.5rem; color: #0f172a; line-height: 1.6; }}
     h1 {{ font-size: 1.85rem; border-bottom: 2px solid #e2e8f0; padding-bottom: 0.5rem; }}
     h2 {{ font-size: 1.25rem; margin-top: 1.8rem; color: #1d4ed8; }}
+    blockquote {{ border-left: 3px solid #cbd5e1; margin: 0.75rem 0; padding: 0.25rem 0.75rem; color: #475569; background: #f8fafc; }}
     table {{ width: 100%; border-collapse: collapse; margin-top: 0.75rem; font-size: 0.88rem; }}
     th, td {{ border: 1px solid #cbd5e1; padding: 0.5rem; text-align: left; vertical-align: top; }}
     th {{ background: #f8fafc; font-weight: 600; }}

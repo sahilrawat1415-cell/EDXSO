@@ -2,8 +2,8 @@ name: scheduled-jobs
 
 on:
   schedule:
-    - cron: "30 1 * * 1"   # Weekly Monday Brief (07:00 IST / 01:30 UTC)
-    - cron: "30 2 1 * *"   # Monthly Source Audit (1st of month 08:00 IST / 02:30 UTC)
+    - cron: "0 * * * *"     # Hourly idempotent check for per-company day/time/timezone + >8d catch-up
+    - cron: "30 2 1 * *"    # Monthly Source Audit (1st of month 08:00 IST / 02:30 UTC)
   workflow_dispatch:
     inputs:
       job:
@@ -23,16 +23,18 @@ jobs:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       GROQ_MODEL: ${{ secrets.GROQ_MODEL }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: "pip"
       - run: pip install -r requirements.txt
-      - if: (github.event_name == 'schedule' && github.event.schedule == '30 1 * * 1') || (github.event_name == 'workflow_dispatch' && inputs.job == 'weekly')
+      - if: (github.event_name == 'schedule' && github.event.schedule == '0 * * * *') || (github.event_name == 'workflow_dispatch' && inputs.job == 'check_schedule')
+        run: python -m jobs.weekly --check-schedule
+      - if: github.event_name == 'workflow_dispatch' && inputs.job == 'weekly'
         run: python -m jobs.weekly
       - if: (github.event_name == 'schedule' && github.event.schedule == '30 2 1 * *') || (github.event_name == 'workflow_dispatch' && inputs.job == 'monthly_audit')
         run: python -m jobs.monthly_audit
-      - if: github.event_name == 'workflow_dispatch' && inputs.job == 'check_schedule'
-        run: python -m jobs.weekly --check-schedule

@@ -1,26 +1,70 @@
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import quote_plus, urlparse
 
-import feedparser
 from ddgs import DDGS
 
-from core.crawler import allowed, discover_rss_feeds_in_html, fetch, normalize_url, web_search
+from core.crawler import allowed, discover_rss_for_url, normalize_url, web_search
 from core.db import Answer, Company, Run, Session, Source, SourceEvent, now
 from core.llm import ask_json
 
 CATEGORIES = ("Customers", "Competitors", "Market")
 _RELIABILITY_LABELS = {"high": 0.85, "medium": 0.65, "med": 0.65, "low": 0.35}
+SOURCE_TYPE_WEIGHTS = {
+    "official": 0.90,
+    "news": 0.80,
+    "forum": 0.65,
+    "vendor_blog": 0.50,
+    "directory": 0.50,
+    "social": 0.45,
+}
+_LOW_VALUE_FEED_TOKENS = ("/comments/feed", "/comment-page", "/tag/", "/tags/", "/archive/", "wp-json/oembed")
 
 
-def _parse_reliability(val, default: float = 0.65) -> float:
-    """Coerce numeric or qualitative ('high'/'medium'/'low') reliability into [0.0, 1.0]."""
+def is_low_value_feed(url: str) -> bool:
+    u = (url or "").lower()
+    return any(tok in u for tok in _LOW_VALUE_FEED_TOKENS)
+
+
+def classify_source_type(url: str, category: str = "Market", company_url: str = "", llm_type: str = "") -> str:
+    """Classify source into official, news, forum, social, directory, or vendor_blog."""
+    host = urlparse(url or "").netloc.lower().removeprefix("www.")
+    comp_host = urlparse(company_url or "").netloc.lower().removeprefix("www.")
+    if comp_host and (host == comp_host or host.endswith("." + comp_host)):
+        return "official"
+    if any(host.endswith(suf) for suf in (".gov", ".gov.in", ".gov.uk", ".edu", ".ac.uk", "europa.eu", "sec.gov", "sebi.gov.in", "rbi.org.in")):
+        return "official"
+    if any(f in host for f in ("reddit.com", "quora.com", "news.ycombinator.com", "hnrss.org", "stackexchange.com", "stackoverflow.com")):
+        return "forum"
+    if any(s in host for s in ("twitter.com", "x.com", "linkedin.com", "youtube.com", "facebook.com", "instagram.com")):
+        return "social"
+    if any(d in host for d in ("g2.com", "capterra.com", "trustpilot.com", "crunchbase.com", "similarweb.com", "glassdoor.")):
+        return "directory"
+    if any(n in host for n in ("reuters.", "bloomberg.", "techcrunch.", "economictimes.", "hindustantimes.", "indianexpress.", "businesstoday.", "forbes.", "cnbc.", "ft.com", "wsj.", "thepienews.", "monitor.icef.", "timeshighereducation.", "universityworldnews.", "livemint.", "moneycontrol.")):
+        return "news"
+    if llm_type in SOURCE_TYPE_WEIGHTS:
+        if category == "Competitors" and llm_type != "news":
+            return "vendor_blog"
+        return llm_type
+    if category == "Competitors":
+        return "vendor_blog"
+    return "news" if "news" in host or "/news" in (url or "").lower() else "vendor_blog"
+
+
+def _parse_reliability(val, source_type: str = "vendor_blog") -> float:
+    base = SOURCE_TYPE_WEIGHTS.get(source_type, 0.50)
     if isinstance(val, str):
         mapped = _RELIABILITY_LABELS.get(val.strip().lower())
-        if mapped is not None:
-            return mapped
-    try:
-        return round(max(0.0, min(1.0, float(val))), 2)
-    except (TypeError, ValueError):
-        return default
+        parsed = mapped if mapped is not None else base
+    else:
+        try:
+            parsed = max(0.0, min(1.0, float(val)))
+        except (TypeError, ValueError):
+            parsed = base
+    # Vendor/competitor self-published blogs should stay capped near 0.55
+    if source_type == "vendor_blog":
+        return round(min(parsed, 0.55), 2)
+    if source_type == "official":
+        return round(max(parsed, 0.85), 2)
+    return round((parsed + base) / 2.0, 2)
 
 
 def _record_event(
@@ -46,34 +90,6 @@ def _record_event(
     )
 
 
-def _probe_publisher_rss(page_url: str) -> list[str]:
-    """Check HTML <link rel='alternate'> or common RSS paths if permitted by robots.txt."""
-    discovered: list[str] = []
-    try:
-        html = fetch(page_url, delay=0.5, timeout=10.0)
-        for feed_url in discover_rss_feeds_in_html(html, page_url):
-            if allowed(feed_url):
-                discovered.append(feed_url)
-    except Exception:
-        pass
-
-    if not discovered:
-        parsed = urlparse(page_url)
-        origin = f"{parsed.scheme}://{parsed.netloc}"
-        for suffix in ("/feed", "/rss.xml", "/feed.xml"):
-            candidate = urljoin(origin, suffix)
-            try:
-                if allowed(candidate):
-                    xml_text = fetch(candidate, delay=0.5, timeout=8.0)
-                    parsed_feed = feedparser.parse(xml_text)
-                    if parsed_feed.entries:
-                        discovered.append(candidate)
-                        break
-            except Exception:
-                continue
-    return discovered
-
-
 def _collect_candidates(profile: dict, answers: list[dict], company_name: str, company_url: str = "") -> tuple[list[dict], list[str], list[dict]]:
     compact_profile = {
         "summary": profile.get("summary", ""),
@@ -88,10 +104,12 @@ Profile: {compact_profile}
 Founder answers: {compact_answers}
 
 Generate targeted intelligence discovery queries across Customers, Competitors, and Market.
+Prefer independent news, regulator filings, review sites, and community forums over vendor marketing blogs.
 Return a JSON object with keys:
 - queries: 12 items, each {{"category": "Customers"|"Competitors"|"Market", "query": "..."}}
 - news_queries: 3-4 concise industry/competitor news keywords
-- competitors: 5-10 competitor names with brief rationale, each {{"name": "...", "reason": "..."}}"""
+- competitors: 5-10 competitor names with brief rationale, each {{"name": "...", "reason": "..."}}""",
+        required_keys=["queries"],
     )
 
     found: list[dict] = []
@@ -108,7 +126,7 @@ Return a JSON object with keys:
         try:
             for r in web_search(query, max_results=6, ddgs_cls=DDGS):
                 href = normalize_url(r.get("href") or "")
-                if not href or href in seen_urls:
+                if not href or href in seen_urls or is_low_value_feed(href):
                     continue
                 seen_urls.add(href)
                 found.append(
@@ -122,7 +140,6 @@ Return a JSON object with keys:
         except Exception:
             continue
 
-    # Check Google News RSS per Step 5; fall back to publishers' own RSS feeds if disallowed by robots.txt.
     news_queries = q_data.get("news_queries") or [f"{company_name} industry news"]
     google_rss_allowed = False
     for nq in news_queries[:4]:
@@ -136,13 +153,13 @@ Return a JSON object with keys:
                         "category": "Market",
                         "url": g_url,
                         "kind": "rss",
+                        "source_type": "news",
                         "reason": f"Google News RSS feed for '{nq}' (robots.txt permitted).",
-                        "reliability": 0.75,
+                        "reliability": 0.78,
                     }
                 )
 
     if not google_rss_allowed:
-        # Discover publishers' own RSS feeds from top Market/Competitors candidates (cap probes for speed)
         probed_hosts: set[str] = set()
         for cand in found:
             if len(rss_candidates) >= 6:
@@ -151,31 +168,34 @@ Return a JSON object with keys:
             if not host or host in probed_hosts:
                 continue
             probed_hosts.add(host)
-            if len(probed_hosts) > 10:
+            if len(probed_hosts) > 8:
                 break
-            for feed_url in _probe_publisher_rss(cand["url"]):
-                if feed_url not in seen_urls:
+            for feed_url in discover_rss_for_url(cand["url"], delay=0.5):
+                if feed_url not in seen_urls and not is_low_value_feed(feed_url):
                     seen_urls.add(feed_url)
+                    st = classify_source_type(feed_url, cand["category"], company_url)
                     rss_candidates.append(
                         {
                             "category": cand["category"],
                             "url": feed_url,
                             "kind": "rss",
-                            "reason": f"Publisher RSS feed discovered from {host} (Google News RSS blocked by robots.txt).",
-                            "reliability": 0.75,
+                            "source_type": st,
+                            "reason": f"Publisher RSS feed discovered from {host}.",
+                            "reliability": SOURCE_TYPE_WEIGHTS.get(st, 0.75),
                         }
                     )
         if company_url:
-            for feed_url in _probe_publisher_rss(company_url):
-                if feed_url not in seen_urls:
+            for feed_url in discover_rss_for_url(company_url, delay=0.5):
+                if feed_url not in seen_urls and not is_low_value_feed(feed_url):
                     seen_urls.add(feed_url)
                     rss_candidates.append(
                         {
                             "category": "Market",
                             "url": feed_url,
                             "kind": "rss",
+                            "source_type": "official",
                             "reason": f"Official site RSS feed discovered at {company_url}.",
-                            "reliability": 0.85,
+                            "reliability": 0.90,
                         }
                     )
         hn_url = f"https://hnrss.org/newest?q={quote_plus(company_name)}"
@@ -183,11 +203,12 @@ Return a JSON object with keys:
             seen_urls.add(hn_url)
             rss_candidates.append(
                 {
-                    "category": "Market",
+                    "category": "Customers",
                     "url": hn_url,
                     "kind": "rss",
-                    "reason": f"Hacker News RSS feed monitoring '{company_name}' mentions.",
-                    "reliability": 0.7,
+                    "source_type": "forum",
+                    "reason": f"Hacker News discussion RSS monitoring '{company_name}'.",
+                    "reliability": 0.65,
                 }
             )
 
@@ -195,7 +216,7 @@ Return a JSON object with keys:
 
 
 def discover_sources(company_id: int, max_sources: int = 30) -> dict:
-    """Discover proposed monitoring sources and extract 5-10 competitors with evidence."""
+    """Discover proposed monitoring sources, classify source types, and extract 5-10 competitors."""
     with Session() as s:
         company = s.get(Company, company_id)
         if not company:
@@ -226,10 +247,12 @@ Candidate URLs from live web search:
 {compact_found}
 
 Select up to {pick_cap} high-value monitoring sources strictly using ONLY URLs present in Candidate URLs.
-Keep each 'reason' short (max 10 words) and aim for balanced coverage across Customers, Competitors, and Market.
+Prefer independent news, regulator sites, review platforms, and community forums over self-published marketing blogs.
+Keep each 'reason' short (max 10 words).
 Return a JSON object with:
-- sources: list of {{"url": "...", "category": "Customers"|"Competitors"|"Market", "kind": "rss"|"page", "reason": "...", "reliability": 0.0-1.0}}
-- competitors: list of 5-10 competitors supported by candidate snippets, each {{"name": "...", "evidence": "...", "source_url": "..."}}"""
+- sources: list of {{"url": "...", "category": "Customers"|"Competitors"|"Market", "kind": "rss"|"page", "source_type": "news"|"official"|"vendor_blog"|"forum"|"social"|"directory", "reason": "...", "reliability": 0.0-1.0}}
+- competitors: list of 5-10 competitors supported by candidate snippets, each {{"name": "...", "evidence": "...", "source_url": "..."}}""",
+                required_keys=["sources"],
             )
         except Exception:
             picked = {
@@ -249,21 +272,23 @@ Return a JSON object with:
         valid_urls = {f["url"] for f in found}
         for item in picked.get("sources") or []:
             u = normalize_url(item.get("url") or "")
-            if u in valid_urls:
+            if u in valid_urls and not is_low_value_feed(u):
                 cat = item.get("category", "Market")
+                cat = cat if cat in CATEGORIES else "Market"
                 kind = item.get("kind", "page")
-                rel = _parse_reliability(item.get("reliability"), default=0.6)
+                st = classify_source_type(u, cat, company.url, item.get("source_type", ""))
+                rel = _parse_reliability(item.get("reliability"), source_type=st)
                 selected.append(
                     {
                         "url": u,
-                        "category": cat if cat in CATEGORIES else "Market",
+                        "category": cat,
                         "kind": kind if kind in ("rss", "page") else "page",
+                        "source_type": st,
                         "reason": (item.get("reason") or "Relevant to company signal stack.").strip(),
                         "reliability": rel,
                     }
                 )
 
-        # Merge evidence-backed competitors (5-10)
         seen_names = set()
         for c in picked.get("competitors") or []:
             cname = (c.get("name") or "").strip() if isinstance(c, dict) else ""
@@ -290,13 +315,10 @@ Return a JSON object with:
                         "source_url": "",
                     }
                 )
-    else:
-        comp_list = []
 
-    # Include discovered publisher RSS feeds
     selected_urls = {x["url"] for x in selected}
     for rss in rss_candidates:
-        if rss["url"] not in selected_urls:
+        if rss["url"] not in selected_urls and not is_low_value_feed(rss["url"]):
             selected.append(rss)
             selected_urls.add(rss["url"])
 
@@ -318,6 +340,7 @@ Return a JSON object with:
                 category=src_data["category"],
                 url=src_data["url"],
                 kind=src_data["kind"],
+                source_type=src_data.get("source_type", "vendor_blog"),
                 reason=src_data["reason"],
                 reliability=src_data["reliability"],
                 status="proposed",
@@ -350,7 +373,7 @@ Return a JSON object with:
 
 
 def reassess_sources_on_context_change(company_id: int, change_note: str = "Company context updated") -> dict:
-    """Reassess active sources after a profile/interview change, returning added and removed sources with reasons."""
+    """Reassess active web sources after a profile/interview change, returning added and removed sources."""
     with Session() as s:
         company = s.get(Company, company_id)
         if not company:
@@ -401,7 +424,8 @@ Existing active sources:
 Return a JSON object with keys:
 - remove: list of {{"id": <int>, "reason": "..."}}
 - new_queries: list of {{"category": "Customers"|"Competitors"|"Market", "query": "..."}}
-- summary: concise 1-2 sentence explanation of how the monitoring focus shifted"""
+- summary: concise 1-2 sentence explanation of how the monitoring focus shifted""",
+        required_keys=["remove", "new_queries"],
     )
 
     removed_ids = {}
@@ -412,7 +436,6 @@ Return a JSON object with keys:
             except (TypeError, ValueError):
                 continue
 
-    # Run search for new context queries
     new_candidates: list[dict] = []
     seen_urls: set[str] = set()
     for q_item in (assessment.get("new_queries") or [])[:4]:
@@ -423,7 +446,7 @@ Return a JSON object with keys:
         try:
             for r in web_search(q, max_results=5, ddgs_cls=DDGS):
                 href = normalize_url(r.get("href") or "")
-                if not href or href in seen_urls:
+                if not href or href in seen_urls or is_low_value_feed(href):
                     continue
                 seen_urls.add(href)
                 new_candidates.append(
@@ -443,19 +466,23 @@ Return a JSON object with keys:
 Context change: {change_note}
 Candidates: {new_candidates[:20]}
 Pick up to 6 genuinely additive sources strictly using Candidate URLs.
-Return JSON with key 'sources': list of {{"url", "category", "kind", "reason", "reliability"}}."""
+Return JSON with key 'sources': list of {{"url", "category", "kind", "reason", "reliability"}}.""",
+            required_keys=["sources"],
         )
         valid_urls = {c["url"] for c in new_candidates}
         for s_item in picked.get("sources") or []:
             u = normalize_url(s_item.get("url") or "")
-            if u in valid_urls:
+            if u in valid_urls and not is_low_value_feed(u):
+                cat = s_item.get("category") if s_item.get("category") in CATEGORIES else "Market"
+                st = classify_source_type(u, cat, company.url)
                 picked_additions.append(
                     {
                         "url": u,
-                        "category": s_item.get("category") if s_item.get("category") in CATEGORIES else "Market",
+                        "category": cat,
                         "kind": s_item.get("kind") if s_item.get("kind") in ("rss", "page") else "page",
+                        "source_type": st,
                         "reason": (s_item.get("reason") or f"Added for context shift: {change_note}").strip(),
-                        "reliability": _parse_reliability(s_item.get("reliability"), default=0.65),
+                        "reliability": _parse_reliability(s_item.get("reliability"), source_type=st),
                     }
                 )
 
@@ -467,7 +494,11 @@ Return JSON with key 'sources': list of {{"url", "category", "kind", "reason", "
         existing_urls = {src.url for src in s.query(Source).filter_by(company_id=company_id).all()}
         for src in (
             s.query(Source)
-            .filter(Source.company_id == company_id, Source.status.in_(["proposed", "approved"]))
+            .filter(
+                Source.company_id == company_id,
+                Source.kind != "upload",
+                Source.status.in_(["proposed", "approved"]),
+            )
             .all()
         ):
             if src.id in removed_ids:
@@ -497,6 +528,7 @@ Return JSON with key 'sources': list of {{"url", "category", "kind", "reason", "
                 category=add_item["category"],
                 url=add_item["url"],
                 kind=add_item["kind"],
+                source_type=add_item["source_type"],
                 reason=add_item["reason"],
                 reliability=add_item["reliability"],
                 status="proposed",
@@ -571,19 +603,25 @@ def add_manual_source(
     category: str = "Market",
     kind: str = "page",
     reason: str = "Manually added by user",
-    reliability: float = 0.7,
+    reliability: float | None = None,
     status: str = "approved",
 ) -> Source:
     url = normalize_url(url)
     with Session() as s:
+        comp = s.get(Company, company_id)
+        comp_url = comp.url if comp else ""
+        st = classify_source_type(url, category, comp_url)
+        rel = _parse_reliability(reliability, source_type=st) if reliability is not None else SOURCE_TYPE_WEIGHTS.get(st, 0.7)
+
         existing = s.query(Source).filter_by(company_id=company_id, url=url).first()
         if existing:
             old = existing.status
             existing.status = status
             existing.category = category
             existing.kind = kind
+            existing.source_type = st
             existing.reason = reason
-            existing.reliability = reliability
+            existing.reliability = rel
             _record_event(s, company_id, existing.id, url, "manual_update", old, status, reason)
             s.commit()
             return existing
@@ -593,8 +631,9 @@ def add_manual_source(
             url=url,
             category=category,
             kind=kind,
+            source_type=st,
             reason=reason,
-            reliability=reliability,
+            reliability=rel,
             status=status,
         )
         s.add(src)

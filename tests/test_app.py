@@ -1,4 +1,5 @@
 from pathlib import Path
+
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -117,4 +118,60 @@ def test_app_empty_db_renders_cleanly(tmp_path, monkeypatch):
     for p in ["Profile", "Feed", "Monday Brief", "Settings"]:
         at.sidebar.radio[0].set_value(p).run()
         assert not at.exception, f"Empty DB failed on {p}: {at.exception}"
+    db.engine.dispose()
+
+
+def test_app_password_gate_and_fallback_banner(tmp_path, monkeypatch):
+    db_file = tmp_path / "gate.db"
+    url = f"sqlite:///{db_file}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("APP_PASSWORD", "supersecret99")
+    db.configure_engine(url)
+    db.init_db()
+
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    assert not at.exception
+    # Sidebar should NOT be unlocked yet; password input & Unlock button appear
+    assert len(at.sidebar.radio) == 0
+    assert any("password" in ti.label.lower() for ti in at.text_input)
+
+    # Wrong password shows error
+    at.text_input[0].set_value("wrong")
+    at.button[0].click().run()
+    assert any("Incorrect password" in e.value for e in at.error)
+
+    # Correct password unlocks full navigation
+    at.text_input[0].set_value("supersecret99")
+    at.button[0].click().run()
+    assert not at.exception
+    assert len(at.sidebar.radio) == 1
+
+    # F4: Invalid Postgres connection shows sanitized error & persistent temporary SQLite banner + disables batch buttons
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+    monkeypatch.setattr("time.sleep", lambda *_a, **_kw: None)
+    original_init = db.init_db
+
+    def fail_when_primary():
+        if "signalstack_fallback" not in db.engine.url.render_as_string(hide_password=False):
+            raise RuntimeError("FATAL: password authentication failed for postgresql://admin:TOPSECRET@badhost/db")
+        return original_init()
+
+    monkeypatch.setattr(db, "init_db", fail_when_primary)
+    at2 = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    assert at2.error
+    assert "TOPSECRET" not in at2.error[0].value
+    assert any("Use temporary local SQLite" in b.label for b in at2.button)
+
+    # Clicking fallback button switches to temporary SQLite fallback and clears failure
+    fb_btn = next(b for b in at2.button if "Use temporary local SQLite" in b.label)
+    fb_btn.click().run()
+    assert not at2.exception
+    assert any("TEMPORARY LOCAL DATABASE" in e.value for e in at2.error)
+
+    # Banner persists across Settings and batch trigger buttons are disabled
+    at2.sidebar.radio[0].set_value("Settings").run()
+    assert not at2.exception
+    assert any("TEMPORARY LOCAL DATABASE" in e.value for e in at2.error)
+    batch_btns = [b for b in at2.button if "Run weekly batch" in b.label]
+    assert batch_btns and batch_btns[0].disabled is True
     db.engine.dispose()

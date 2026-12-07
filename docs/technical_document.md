@@ -22,16 +22,16 @@ Scheduler / Manual ─▶ Crawler (robots.txt) ─▶ De-dup ─▶ Analysis & R
 ```
 
 ### Core Modules
-- `core/db.py`: SQLAlchemy ORM (`Company`, `Answer`, `Source`, `SourceEvent`, `Record`, `Brief`, `Run`) supporting local SQLite and hosted PostgreSQL (`postgres://` automatically normalized to `postgresql://`).
-- `core/llm.py`: JSON-enforced Groq client (`qwen/qwen3.8-27b` primary, cooldown-aware fallback to `openai/gpt-oss-20b` and `openai/gpt-oss-120b`) with JSON fence stripping and zero-retry SDK bypass for deterministic rate-limit recovery.
-- `core/research.py`: Collects homepage text (plus `/about` and `/products` fallback subpages for JS-heavy sites) and DuckDuckGo snippets (`ddgs`), separating URL-grounded `facts` from unverified `assumptions` and explicit `limitations`.
+- `core/db.py`: SQLAlchemy ORM (`Company`, `Answer`, `Source`, `SourceEvent`, `Record`, `Brief`, `Run`, `Usage`) supporting local SQLite and hosted PostgreSQL via `psycopg[binary]` (`postgres://` normalized to `postgresql+psycopg://` with password URL-encoding, `published_date DATE` migration, and `cascade_delete_company`).
+- `core/llm.py`: Multi-provider JSON client (`qwen/qwen3.8-27b` primary, validated against Groq's live models list, cooldown fallback across `openai/gpt-oss-20b` and `openai/gpt-oss-120b`, plus optional OpenRouter/Gemini backups), `Retry-After` backoff with jitter, schema validation retry, `LLMUnavailable` error handling, and `Usage` token logging.
+- `core/research.py`: Collects homepage text (plus `/about`, `/about-us`, `/pricing`, `/products`, `/solutions`, `/blog`, and `sitemap.xml` fallbacks for JS-heavy sites) and multi-backend web search (`ddgs` -> optional Brave API -> Google News RSS), separating URL-grounded `facts` from `assumptions` and flagging `incomplete` profiles (`< 3` evidence sources).
 - `core/interview.py`: Adaptive 10-question founder interview covering revenue, segments, pain points, differentiation, competitors, market shifts, risks, priorities, internal data, and key decisions—supporting vague-answer follow-ups, skipping, and inline edits that trigger profile rebuilds.
-- `core/sources.py`: Discovers up to 30 candidate URLs strictly validated against search results, checks `robots.txt` for Google News RSS vs. publisher RSS feeds, extracts 5–10 evidence-backed competitors, and handles **Context Change Reassessment** (recording added/removed sources and reasons in `source_events`).
-- `core/crawler.py`: Polite crawler (`SignalStackBot/0.1`) enforcing `robots.txt` (`401`/`403`/`5xx`/unreachable = blocked, `404` = allow), per-domain rate limits (2s default), HTML/RSS extraction via `trafilatura` and `feedparser`, and SHA-256 + URL deduplication. Missing publication dates are preserved as `"unknown"`.
-- `core/analysis.py`: Prompt-injection-hardened analyzer extracting structured signals, verbatim `evidence_quote`, and weighted ranking score.
-- `core/brief.py`: Generates the 10-section Monday Morning Brief (`Executive Summary`, `Top Signals`, `Customer Voice`, `Competitor Moves`, `Market & Macro`, `Internal Feedback & Risks`, `Opportunities`, `Threats`, `Action Items & Owners`, and a Python-built `Source Appendix`), strips any non-existent `[R<id>]` citations, exports Markdown/HTML, and persists action status (`open`, `in_progress`, `done`).
+- `core/sources.py`: Discovers up to 30 candidate URLs strictly validated against search results, classifies `source_type` (`official`, `news`, `vendor_blog`, `forum`, etc.) with reliability caps, filters low-value `/comments/feed` / `/tag/` / `/archive/` feeds, extracts 5–10 evidence-backed competitors, and handles **Context Change Reassessment** (recording added/removed sources in `source_events`).
+- `core/crawler.py`: Polite crawler (`SignalStackBot/0.1`) enforcing `robots.txt` (24h cache, 1 retry on timeout/5xx, `401`/`403` blocked), per-domain 2s rate limits, 45s run budget, page text-hash change diff summaries, RSS/snippet fallbacks for blocked pages, normalized ISO/`NULL` `published` dates (rejecting sentinel/future/crawl dates), and optional `auto_analyze`.
+- `core/analysis.py`: Prompt-injection-hardened (`<article>` delimiters) analyzer running in resumable batches of 10 (`analysis_error` per record), NFKC + fuzzy quote verification (`SequenceMatcher > 0.90`), Python-computed `verification`, and calibrated weighted scoring.
+- `core/brief.py`: Generates the 10-section Monday Morning Brief selecting fresh 7-day/unused records (falling back to `"Carried over from earlier weeks"` when `< 5` new records exist), excluding `score IS NULL` and `sample_data` by default, capping domains at 3/brief and sections at 5 bullets, gating `"confirmed"` to `verified` records, enforcing `MIN_ACTION_SCORE = 0.45`, stripping invalid `[R<id>]` citations, and exporting XSS-escaped HTML.
 - `core/internal.py`: Parses CSV, Excel, PDF, and text files into provenance-labeled chunks (`filename (row/page/section)`), clearly flags synthetic test inputs as `[SAMPLE DATA]`, and feeds extracted insights into the Signal Stack.
-- `jobs/weekly.py` & `jobs/monthly_audit.py`: Automated CLI and GitHub Actions workflows for weekly brief generation (including `--check-schedule` timezone checks) and monthly source hygiene (dead URLs, `>=3` consecutive failures, canonical URL duplicates, low-score `<0.35` flags, and fresh discovery).
+- `jobs/weekly.py` & `jobs/monthly_audit.py`: Hourly `--check-schedule` scheduler (idempotent per ISO week with `> 8d` catch-up) and monthly source audit (removing only `>= 3` `dns`/`http_404`/`http_410` or duplicate canonical URLs while keeping `robots_blocked`/`http_403` and proposing RSS replacements).
 
 ---
 
@@ -40,15 +40,15 @@ Scheduler / Manual ─▶ Crawler (robots.txt) ─▶ De-dup ─▶ Analysis & R
 ### Weighted Ranking Formula
 Each analyzed record receives a deterministic composite score in `[0.0, 1.0]`:
 
-$$\text{Score} = 0.25(\text{Relevance}) + 0.20(\text{Impact}) + 0.15(\text{Urgency}) + 0.15(\text{Reliability}) + 0.15(\text{Recency}) + 0.10(\text{Novelty})$$
+$$\text{Score} = 0.22(\text{Relevance}) + 0.18(\text{Impact}) + 0.15(\text{Urgency}) + 0.13(\text{Reliability}) + 0.12(\text{Recency}) + 0.10(\text{Novelty}) + 0.10(\text{EvidenceStrength}) + \text{VerAdj}$$
 
-where `Recency = max(0, 1 - age_days / 90)` for parseable dates and `0.30` when publication date is missing or `"unknown"`.
+where `Recency = max(0, 1 - age_days / 90)` for parseable dates (`0.30` when `published` is `NULL`), `VerAdj = +0.05` for `verified`, `0.0` for `single_source`, and `-0.10` for `unverified`, followed by duplicate-story clustering penalties and rank calibration across `[0.1, 0.98]`.
 
 ### Hallucination & Trust Controls
 1. **Strict URL Grounding:** Research facts and discovered sources are rejected or moved to `assumptions` if their URL does not appear in retrieved evidence/search results.
-2. **Verbatim Quote Verification:** If the LLM's `evidence_quote` is not a normalized substring of the crawled article text, `verification` is downgraded to `unverified`.
-3. **Multi-Source Corroboration:** A signal cannot retain `verified` status unless supported by a high-reliability official source (`reliability >= 0.80`), internal evidence, or `>= 2` independent domains; otherwise it is downgraded to `single_source`.
-4. **Brief Citation Enforcement:** Regex validation (`[R(\d+)]`) strips any citation ID outside the top-30 DB records included in the brief, and Section 10 (`Source Appendix`) is constructed deterministically in Python from SQLAlchemy rows.
+2. **Normalized Verbatim Quote Verification:** Quotes are checked after Unicode NFKC, smart-quote, and whitespace normalization (plus `SequenceMatcher > 0.90`); missing quotes force `verification = "unverified"`.
+3. **Python Verification Computation:** `verification` is computed deterministically in Python (`verified` when from the company's own domain, a regulator/exchange domain, internal data, or corroborated by `>= 2` distinct domains on the same entity/event within 14 days; `single_source` otherwise), preserving the LLM's claim separately as `llm_claim`.
+4. **Brief Citation & Safety Enforcement:** Regex validation (`[R(\d+)]`) strips any ID outside the selected records, gates the word `"confirmed"` to `verified` records, excludes `sample_data` by default (tagging `[SAMPLE]` when included), and escapes HTML in `brief_to_html()`.
 
 ---
 
@@ -66,12 +66,12 @@ Signal Stack uses SQLAlchemy (`core/db.py`), switching seamlessly between local 
 
 ## 4. Verification Summary
 
-### Automated Tests (`pytest` + Streamlit `AppTest`)
-- **12 / 12 tests passing** (`tests/test_core.py` and `tests/test_app.py`), covering URL normalization, LLM JSON extraction/fallback, `robots.txt` blocking & hash deduplication, fact/assumption separation, interview skip/edit/rebuild, context-change source diffs, exact scoring & quote downgrading, 10-section brief citation rejection, CSV/Excel internal uploads, weekly schedule matching, monthly audit removal rules, and full 8-page Streamlit navigation on both populated and empty databases.
+### Automated Tests (`pytest` + Streamlit `AppTest` + `ruff`)
+- **23 / 23 tests passing** (`tests/test_core.py` and `tests/test_app.py`) and **`ruff` clean**, covering `postgresql+psycopg://` URL normalization, `parse_published_date()` and sentinel/crawl-date migration, `LLMUnavailable` & schema validation retry, `robots.txt` 24h cache + page diff summaries + blocked RSS fallback, resumable 10-record batch `analyze_company()` with per-record `analysis_error`, Python verification & fuzzy Unicode quote matching, `web_search()` fallbacks & `incomplete` flag, low-value feed filtering, 7-day/carried-over/domain-capped/XSS-safe brief generation, ISO-week idempotent + `>8d` catch-up scheduling, `APP_PASSWORD` login gate, temporary SQLite fallback banner/disabled triggers, and cascade company deletion.
 
 ### Live End-to-End Multi-Industry Run
-Verified across three distinct industries using live web search, live HTTP/RSS crawling, and live Groq inference:
-- **MeetUniversity** (EdTech / Study Abroad): `22` approved sources (after context change + monthly audit), `5` competitors, `10` interview answers, `53` real crawled external records + `3` clearly labeled `[SAMPLE DATA]` internal CRM insights, and context-change reassessment (`+4` UK/Germany/Ireland STEM sources added, `7` off-focus/noisy feeds removed with reasons).
-- **Zerodha** (FinTech / Retail Brokerage): `17` approved sources, `6` competitors, `5` interview answers, `16` real crawled records, and end-to-end `jobs.weekly` execution.
-- **PostHog** (Developer Tools / Analytics SaaS): `27` approved sources, `9` competitors, `5` interview answers, `61` real crawled records.
-- **Totals:** `130` real external records crawled across 3 industries; `24` logged `Run` entries including visible `partial` crawl failures on sites enforcing `robots.txt` disallows or HTTP `403` blocks; 3 formatted briefs exported to `samples/`.
+Verified across three distinct industries using live web search, live HTTP/RSS crawling, and live Groq inference (plus live NVIDIA research verification):
+- **MeetUniversity** (EdTech / Study Abroad): `22` approved sources (after context change + monthly audit), `5` competitors, `10` interview answers, `56` records (`0` unscored, `0` bad dates), and regenerated non-overlapping brief (`0%` overlap with previous brief).
+- **Zerodha** (FinTech / Retail Brokerage): `17` approved sources, `6` competitors, `5` interview answers, `16` records (`0` unscored), and regenerated brief demonstrating `"Carried over from earlier weeks"` fallback.
+- **PostHog** (Developer Tools / Analytics SaaS): `27` approved sources, `9` competitors, `5` interview answers, `61` records (`0` unscored, `19` Python-verified records), and regenerated non-overlapping brief (`0%` overlap).
+- **Totals:** `133` records (`0` `score IS NULL`, `0` sentinel/crawl-date `published` rows) across 3 industries; regenerated Markdown/HTML briefs exported to `samples/`.

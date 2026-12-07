@@ -176,7 +176,8 @@ Return a JSON object with keys:
                 title=title,
                 text=full_text[:5000],
                 hash=h,
-                published=now().strftime("%Y-%m-%d"),
+                published=None,
+                published_date=None,
                 is_internal=True,
                 source_label=display_label,
                 analysis={"sample_data": True} if is_sample else None,
@@ -188,6 +189,8 @@ Return a JSON object with keys:
                         rec=rec,
                         reliability=src.reliability,
                         independent_source_count=1,
+                        company_name=company.name,
+                        company_url=company.url,
                     )
                     analysis["area"] = "Internal"
                     analysis["internal_category"] = cat
@@ -195,8 +198,8 @@ Return a JSON object with keys:
                         analysis["sample_data"] = True
                     rec.analysis = analysis
                     rec.score = score
-                except Exception:
-                    pass
+                except Exception as exc:
+                    rec.analysis_error = str(exc)[:400]
 
             s.add(rec)
             s.flush()
