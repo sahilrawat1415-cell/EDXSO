@@ -162,7 +162,7 @@ Uses only free or open-source tools ($0/month; see [docs/cost_statement.md](docs
 - Sample briefs: [samples/](samples/)
 - Technical & cost docs: [docs/technical_document.md](docs/technical_document.md), [docs/cost_statement.md](docs/cost_statement.md)
 - Live URL: https://cr8rx8f2ckw5kt9yek2zv2.streamlit.app
-- Video: https://drive.google.com/file/d/1k_5BCin_0pje8uS4_YGTHPMGffwpQuYE/view?usp=drive_link
+- Video: https://drive.google.com/file/d/1dDraamFW2t9VBiX0CUadKpK7o6iXg0lr/view?usp=sharing
 
 ## Author
 Sahil Rawat
